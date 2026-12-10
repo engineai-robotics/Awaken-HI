@@ -1,0 +1,127 @@
+# Flow-matching post-training with root motion in a yaw-aligned local frame.
+#
+# Model action (40 dims), re-encoded from the 57-dim source in the yaw-aligned frame
+# of the current state: [0:3] dp, [3:9] rot6d, [9:38] dof_pos, [38:40] grippers.
+# Model state (37 dims): rot6d + dof_pos + grippers. dp q01/q99 come from the
+# local_root stats profile; rot6d is left in [-1, 1].
+#
+# Paths are empty here. Pass BASE_VLM / DATASET_PATH / CHECKPOINT_PATH to
+# scripts/train.sh, or the matching keys on the command line.
+
+run_id: humanoid_vla_posttrain
+run_root_dir: ./playground/Checkpoints
+seed: 42
+wandb_entity: ""
+wandb_project: vla-posttrain
+
+framework:
+  qwenvl:
+    base_vlm: ""
+    attn_implementation: flash_attention_2
+    vl_hidden_dim: 2048
+    min_pixels: null
+    max_pixels: null
+
+  action_model:
+    action_model_type: DiT-M
+    hidden_size: 1024
+    add_pos_embed: true
+    max_seq_len: 1024
+    action_dim: 40
+    state_dim: 37
+    state_dropout_prob: 0.0
+    future_action_window_size: 49
+    action_horizon: 50
+    past_action_window_size: 0
+    repeated_diffusion_steps: 4
+    noise_beta_alpha: 1.5
+    noise_beta_beta: 1.0
+    noise_s: 0.999
+    num_timestep_buckets: 1000
+    num_inference_timesteps: 4
+    num_target_vision_tokens: 32
+    use_action_head_stability: true
+    use_action_conditioning_layernorm: true
+    diffusion_model_cfg:
+      cross_attention_dim: 2048
+      dropout: 0.2
+      final_dropout: true
+      interleave_self_attention: true
+      norm_type: "ada_norm"
+      num_layers: 16
+      output_dim: 1536
+      positional_embeddings: null
+      adaln_scale_tanh_max: 1.0
+      adaln_shift_tanh_max: 1.0
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    dataset_path: ""
+    robot_type: humanoid_local_root
+    data_mix: ""
+    action_mode: abs
+    episode_split_policy: stride
+    val_stride: 1000
+    stats_profile: local_root
+    use_unified_stats: true
+    action_chunk_size: 50
+    include_state: true
+    trust_metadata_language: true
+    default_image_resolution: [3, 224, 224]
+    image_size: [224, 224]
+    train_image_sizes: null
+    image_transforms:
+      enable: false
+      prob: 1.0
+      max_num_transforms: 3
+      random_order: false
+    per_device_batch_size: 16
+    num_workers: 4
+    sequential_step_sampling: false
+    persistent_workers: false
+    prefetch_factor: 2
+    pin_memory: false
+    video_backend: pyav
+    include_raw_image_for_log: true
+    balance_dataset_weights: true
+    balance_trajectory_weights: true
+    sampling_repeat_rules: []
+
+trainer:
+  # Full checkpoint to initialize from; empty starts from the base VLM.
+  pretrained_checkpoint: ""
+  reload_modules: ""
+  freeze_modules: ""
+
+  max_train_steps: 30000
+  num_warmup_steps: 2000
+  save_interval: 15000
+  eval_interval: 2000
+  learning_rate:
+    base: 1.0e-04
+    qwen_vl_interface: 1.0e-05
+    action_model: 1.0e-04
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr: 1.0e-06
+  repeated_diffusion_steps: 4
+  logging_frequency: 200
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  skip_nonfinite_loss: true
+
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-08
+
+  eval_enable_test_set: false
+  eval_enable_train_set: false
+  eval_num_batches: 1
+  eval_per_device_batch_size: 1
+  sample_log_interval: 5000
+  sample_log_max_samples: 2
+
+  is_resume: false

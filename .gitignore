@@ -1,2 +1,10 @@
 __pycache__/
+*.py[cod]
+.pytest_cache/
+playground/
+wandb/
+*.egg-info/
+.venv/
+logs/
+.tmp/
 /preview/.state/

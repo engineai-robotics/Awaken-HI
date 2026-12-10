@@ -1,0 +1,83 @@
+# Linux x86_64, CUDA 13 (prebuilt wheels include sm_120), Python 3.10.
+#
+# One command, from this directory:
+#
+#   uv sync
+#
+# uv creates .venv, downloads CPython 3.10 if needed, and installs the pins
+# below. The NVIDIA driver must support CUDA 13. A system CUDA toolkit is not
+# required: torch brings the CUDA 13 runtime, and FlashAttention is a prebuilt
+# sm_120 wheel.
+#
+# Do not point the default index at a generic PyPI mirror before syncing.
+# Mirrors that omit the "+cu130" filenames make uv reject these wheels.
+
+[project]
+name = "vla-post"
+version = "0.0.0"
+description = "VLA post-training and inference for humanoid robots with a Qwen3-VL backbone and a flow-matching DiT action head."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    "torch==2.14.1+cu130",
+    "torchvision==0.29.1+cu130",
+    # Astral wheel built for torch 2.14 + CUDA 13. The local version is required:
+    # "==2.8.3.post1" also matches the torch 2.10 wheel on the same index.
+    "flash-attn==2.8.3.post1+cu.13.0.torch.2.14",
+    "transformers==4.57.1",
+    "accelerate==1.5.2",
+    "deepspeed==0.17.5",
+    "diffusers==0.35.1",
+    "omegaconf==2.3.0",
+    "wandb==0.21.4",
+    "qwen-vl-utils==0.0.14",
+    "numpy==1.26.4",
+    "pandas==2.2.3",
+    "pydantic==2.10.6",
+    "numpydantic==1.6.9",
+    "pyarrow==14.0.1",
+    "av==12.3.0",
+    "opencv-python==4.10.0.84",
+    "pillow==11.3.0",
+    "rich==13.9.4",
+    "einops==0.8.1",
+    "safetensors==0.6.2",
+    "tqdm==4.67.1",
+    "timm==1.0.19",
+    "msgpack==1.1.0",
+    "websockets==14.2",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+# The repository runs from source (python -m posttrain..., scripts/*.sh), so
+# uv installs only the dependencies and does not build the project itself.
+package = false
+# The locked CUDA wheels exist only for Linux x86_64.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+# deepspeed 0.17.5 is an sdist and imports torch while it builds.
+[tool.uv.extra-build-dependencies]
+deepspeed = [{ requirement = "torch", match-runtime = true }]
+
+# Skip DeepSpeed's optional CUDA op build. ZeRO uses the Python package.
+[tool.uv.extra-build-variables]
+deepspeed = { DS_BUILD_OPS = "0", DS_BUILD_AIO = "0", DS_BUILD_CUFILE = "0" }
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
+flash-attn = { index = "astral-cu130" }
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[[tool.uv.index]]
+name = "astral-cu130"
+url = "https://wheels.astral.sh/simple/cu130/"
+explicit = true

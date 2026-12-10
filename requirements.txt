@@ -1,0 +1,33 @@
+# On Linux x86_64 CUDA hosts, prefer the locked environment in uv.lock (uv sync).
+# Post-training for a Qwen3-VL backbone and a flow-matching DiT action head.
+#
+# Optional, installed separately because it needs a CUDA-matched build:
+#   - flash-attn      (framework.qwenvl.attn_implementation: flash_attention_2;
+#                      use sdpa when it is unavailable)
+
+torch
+torchvision
+transformers==4.57.1
+accelerate==1.5.2
+deepspeed
+diffusers
+omegaconf
+wandb
+qwen-vl-utils
+numpy==1.26.4
+pandas
+pydantic==2.10.6
+numpydantic==1.6.9
+pyarrow==14.0.1
+av==12.3.0
+opencv-python
+pillow
+rich
+einops
+safetensors
+tqdm
+timm
+
+# Inference server wire format (posttrain/server).
+msgpack>=1.0
+websockets>=13.0
