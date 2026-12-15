@@ -469,7 +469,12 @@ Model weights, datasets, and other external artifacts are not covered by this re
 ```bibtex
 @misc{engineai2026awakenhiscalinghumanoidintelligence,
       title={Awaken-HI: Scaling Humanoid Intelligence with Whole-Body Human Experience},
-      author={EngineAI},
+      author={EngineAI and Shuiqi Cheng and Boren Jiang
+          and Weilong Ju and Liyun Li and Xuanyi Li
+          and Chujie Qin and Kai Wang and Kun Cheng
+          and Haoyin Fan and Jiarong Feng and Jingbo Gong
+          and Alan Liu and Shuixin Luo and Yang Wang
+          and Yucheng Zhang and Zilong Zhang},
       year={2026},
       eprint={2611.26420},
       archivePrefix={arXiv},
