@@ -29,6 +29,18 @@
 - **Awaken-Human** provides 50,000 hours of first-person stereo video aligned with full-body human motion across diverse tasks and settings.
 - **Scaling and generalization.** With more human pretraining data, action prediction error fell according to an empirical scaling law and real-robot success rose. The policy handled objects unseen in robot post-training and new object–destination pairings.
 
+## 🚀 Getting Started
+
+| I want to... | Guide |
+| :--- | :--- |
+| Set up the environment | [Installation](#installation) |
+| Download pretrained model weights | [Model Checkpoints](https://huggingface.co/EngineAI-Embodied/Awaken-HI) |
+| Fine-tune on real-robot data | [Real-Robot Post-Training](#real-robot-post-training) |
+| Fine-tune on simulation data | [Simulation Post-Training](examples/awaken_mark/README.md) |
+| Connect a policy to Awaken-Mark | [Simulation Evaluation Interface](examples/awaken_mark/README.md#start-the-policy-server) |
+| Run synchronous inference | [Sync Inference](#synchronous-inference) |
+| Run real-time chunking inference | [RTC Inference](#inference-time-rtc) |
+
 ## 📋 TODO
 
 We release project resources in stages.
@@ -115,6 +127,8 @@ docs/           Project page assets and static site
 See the [Awaken-Mark example](examples/awaken_mark/README.md) to fine-tune Awaken-HI on the [Awaken-Human-Sim](https://huggingface.co/datasets/EngineAI-Embodied/Awaken-Human-Sim) dataset, [run inference with the Policy Server](examples/awaken_mark/README.md#start-the-policy-server), and test the T800 WebSocket v2 endpoint locally without installing a simulator.
 
 Official closed-loop evaluation currently runs on the Awaken-Mark platform. We plan to open-source the platform in a future release.
+
+<a name="installation"></a>
 
 ## 🛠️ Installation
 
@@ -271,6 +285,8 @@ python scripts/prewarm_step_cache.py \
   --dataset-path /path/to/dataset_or_union \
   --splits train,test
 ```
+
+<a name="real-robot-post-training"></a>
 
 ## 🏋️ Training
 
