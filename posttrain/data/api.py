@@ -50,7 +50,8 @@ def make_LeRobotSingleDataset(
         if chunk_size is not None and hasattr(data_config, "action_chunk_size"):
             data_config.action_chunk_size = int(chunk_size)
     modality_config = data_config.modality_config()
-    transforms = data_config.transform()
+    no_clip = data_cfg.get("joint_no_clip", False) if data_cfg is not None else False
+    transforms = data_config.transform(joint_no_clip=no_clip)
     dataset_path = data_root_dir / data_name
     if robot_type not in ROBOT_TYPE_TO_EMBODIMENT_TAG:
         print(f"Warning: Robot type {robot_type} not found in ROBOT_TYPE_TO_EMBODIMENT_TAG, using {EmbodimentTag.NEW_EMBODIMENT} as default")

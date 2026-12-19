@@ -4,11 +4,13 @@ from posttrain.model.checkpoint_bundle import RTCError
 
 def rtc_metadata(bundle):
     rtc_config = bundle.config.get("framework", {}).get("action_model", {}).get("rtc") or {}
+    no_clip = bundle.config.get("datasets", {}).get("vla_data", {}).get("joint_no_clip") is True
     return {
         "version": 2, "selection": "auto", "selected_mode": bundle.selected_mode,
         "source": "checkpoint_config" if "enabled" in rtc_config else "legacy_absent",
         "method": "vjp_guidance_v1", "sampler_id": "flow_matching_vjp_v1",
-        "supports_empty_prefix": True, "prefix_encoding": "local_root_q99_clip_v1",
+        "supports_empty_prefix": True,
+        "prefix_encoding": "local_root_q99_joint_no_clip_v1" if no_clip else "local_root_q99_clip_v1",
         "previous_action_dim": 38,
         "return_layout": "full_chunk",
         "schema_id": bundle.contract.get("schema_id", "humanoid_abs38_v1"),

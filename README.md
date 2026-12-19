@@ -12,10 +12,11 @@
 <p align="center"><strong>Scaling Humanoid Intelligence with Whole-Body Human Experience</strong></p>
 
 <p align="center">
-  <a href="https://engineai-robotics.github.io/Awaken-HI/"><img src="docs/assets/badges/project-page.svg" alt="Project Page" /></a>
-  <a href="https://arxiv.org/abs/2611.26420"><img src="docs/assets/badges/paper.svg" alt="Technical Report" /></a>
-  <a href="https://huggingface.co/datasets/EngineAI-Embodied/Awaken-Human"><img src="docs/assets/badges/data.svg" alt="Awaken-Human Data" /></a>
-  <a href="https://huggingface.co/EngineAI-Embodied/Awaken-HI"><img src="docs/assets/badges/model.svg" alt="Awaken-HI Model" /></a>
+  <a href="https://engineai-robotics.github.io/Awaken-HI/"><img src="docs/assets/badges/project-page.svg" height="22" alt="Project Page" /></a>
+  <a href="https://arxiv.org/abs/2611.26420"><img src="docs/assets/badges/paper.svg" height="22" alt="Technical Report" /></a>
+  <a href="https://huggingface.co/EngineAI-Embodied/Awaken-HI"><img src="docs/assets/badges/model.svg" height="22" alt="Awaken-HI Model" /></a>
+  <a href="https://huggingface.co/datasets/EngineAI-Embodied/Awaken-Human"><img src="docs/assets/badges/data.svg" height="22" alt="Awaken-Human Real-World Data" /></a>
+  <a href="https://huggingface.co/datasets/EngineAI-Embodied/Awaken-Human-Sim"><img src="docs/assets/badges/sim.svg" height="22" alt="Awaken-Human-Sim Simulation Data" /></a>
 </p>
 
 <p align="center">
@@ -30,14 +31,14 @@
 
 ## 📋 TODO
 
-We plan to open-source resources in stages.
+We release project resources in stages.
 
 <p>
   ☑ <del>Technical report</del><br>
   ☑ <del>Dataset</del><br>
   ☑ <del>Code, including inference code</del><br>
   ☑ <del>Model weights</del><br>
-  ☐ Simulation platform
+  ☑ <del>Simulation training & evaluation interface</del>
 </p>
 
 ## 🎬 Real-robot demos
@@ -107,6 +108,12 @@ examples/       In-process Sync and RTC inference examples
 tests/          Unit and contract tests
 docs/           Project page assets and static site
 ```
+
+## Awaken-Mark simulation testing
+
+See the [Awaken-Mark example](examples/awaken_mark/README.md) to fine-tune Awaken-HI on the [Awaken-Human-Sim](https://huggingface.co/datasets/EngineAI-Embodied/Awaken-Human-Sim) dataset, [run inference with the Policy Server](examples/awaken_mark/README.md#start-the-policy-server), and test the T800 WebSocket v2 endpoint locally without installing a simulator.
+
+Official closed-loop evaluation runs on the separate, closed-source Awaken-Mark platform.
 
 ## 🛠️ Installation
 
@@ -243,7 +250,7 @@ export SAMPLING_REPEAT_RULES='[
 - `local_root`: the same structure, with action entries `50:53` replaced by statistics for yaw-aligned root displacement over 50-step chunks.
 - `__local_root_provenance__`: generation metadata, including `"state_ref": true` and `"chunk_size": 50`.
 
-State and action values are normalized with `q01` and `q99`; rotation 6D is not normalized. This repository consumes, but does not generate, these statistics. Root displacement must be computed with `posttrain.data.transform.root_frame.encode_local_root_from_reference`, using the current observation state as the reference.
+State and action values are normalized with `q01` and `q99`; rotation 6D is not normalized. Training reads these statistics from `meta/stats_local_root.json`. For a training-only LeRobot v2 directory, you can generate this file with the [Awaken-Mark `--compute-stats` command](examples/awaken_mark/README.md#splits-and-statistics). Root displacement must be computed with `posttrain.data.transform.root_frame.encode_local_root_from_reference`, using the current observation state as the reference.
 
 The default preflight accepts provenance methods `exact_full` and `native_exact_full_valid_ranges`. Set `REQUIRE_EXACT_STATS=0` to allow other methods with a warning.
 

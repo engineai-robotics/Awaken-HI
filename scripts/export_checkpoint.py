@@ -43,6 +43,7 @@ VLA_DATA_KEYS = (
     "dataset_py",
     "image_size",
     "include_state",
+    "joint_no_clip",
     "robot_type",
     "stats_profile",
     "use_unified_stats",

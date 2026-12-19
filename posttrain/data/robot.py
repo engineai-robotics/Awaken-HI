@@ -65,12 +65,18 @@ class HumanoidRobotConfig:
             ),
         }
 
-    def transform(self):
+    def transform(self, *, joint_no_clip: bool = False) -> ComposedModalityTransform:
+        """Scale absolute joints with q01/q99. Preserve root and hand clipping in both modes."""
+        if type(joint_no_clip) is not bool:
+            raise ValueError("datasets.vla_data.joint_no_clip must be a boolean")
         q99_modes = {
             key: "q99"
             for key in self.state_keys + self.action_keys
             if key not in self._rot_keys + self._aux_keys
         }
+        if joint_no_clip:
+            for key in ("state.dof_pos", "action.dof_pos"):
+                q99_modes[key] = "q99_unclipped"
         return ComposedModalityTransform(
             transforms=[
                 LocalRootTransform(

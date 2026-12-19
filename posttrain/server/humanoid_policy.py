@@ -117,6 +117,7 @@ class HumanoidPolicy:
 
     rtc_protocol_version = None
     action_horizon = ACTION_HORIZON
+    joint_no_clip = False
 
     def __init__(
         self,
@@ -204,6 +205,11 @@ class HumanoidPolicy:
                 "that attaches `model.norm_stats`."
             )
 
+        cfg = self.bundle.config if rtc_protocol_version is not None else getattr(self.model, "config", None)
+        data_cfg = cfg.get("datasets", {}).get("vla_data", {}) if hasattr(cfg, "get") else {}
+        self.joint_no_clip = data_cfg.get("joint_no_clip", False)
+        if type(self.joint_no_clip) is not bool:
+            raise ValueError("datasets.vla_data.joint_no_clip must be a boolean")
         self.norm_key = check_unnorm_key(self.model.norm_stats, unnorm_key)
         stats = self.model.norm_stats[self.norm_key]
         self._build_norm_params(stats["state"], stats["action"])
@@ -299,26 +305,37 @@ class HumanoidPolicy:
             MODEL_ACTION_DIM,
         )
 
-    @staticmethod
+    def _clip_mask(self, mask: np.ndarray) -> np.ndarray:
+        """Return the bounded axes of a 37D state or 40D action, preserving its scaling mask."""
+        if not self.joint_no_clip:
+            return mask
+        limited = mask.copy()
+        joints = {MODEL_STATE_DIM: MS_DOF_SLICE, MODEL_ACTION_DIM: MA_DOF_SLICE}
+        limited[joints[mask.size]] = False
+        return limited
+
     def _normalize_masked(
+        self,
         raw: np.ndarray, q01: np.ndarray, q99: np.ndarray, mask: np.ndarray
     ) -> np.ndarray:
         x = np.asarray(raw, dtype=np.float64)
         out = np.array(x, dtype=np.float64)
         denom = q99 - q01
         out[..., mask] = 2.0 * (x[..., mask] - q01[mask]) / denom[mask] - 1.0
-        out[..., mask] = np.clip(out[..., mask], -1.0, 1.0)
+        limited = self._clip_mask(mask)
+        out[..., limited] = np.clip(out[..., limited], -1.0, 1.0)
         return out.astype(np.float32)
 
-    @staticmethod
     def _denormalize_masked(
+        self,
         norm: np.ndarray, q01: np.ndarray, q99: np.ndarray, mask: np.ndarray
     ) -> np.ndarray:
         x = np.asarray(norm, dtype=np.float64)
         out = np.array(x, dtype=np.float64)
         denom = q99 - q01
-        clipped = np.clip(x[..., mask], -1.0, 1.0)
-        out[..., mask] = 0.5 * (clipped + 1.0) * denom[mask] + q01[mask]
+        limited = self._clip_mask(mask)
+        out[..., limited] = np.clip(x[..., limited], -1.0, 1.0)
+        out[..., mask] = 0.5 * (out[..., mask] + 1.0) * denom[mask] + q01[mask]
         return out.astype(np.float32)
 
     # ------------------------------------------------------------- sim <-> model
@@ -461,7 +478,7 @@ class HumanoidPolicy:
         unclipped[:, mask] = 2 * (raw[:, mask] - self.action_q01[mask]) / (
             self.action_q99[mask] - self.action_q01[mask]
         ) - 1
-        clip_delta = np.maximum(np.abs(unclipped[:, mask]) - 1, 0)
+        clip_delta = np.maximum(np.abs(unclipped[:, self._clip_mask(mask)]) - 1, 0)
         previous_model = np.zeros((1, self.action_horizon, MODEL_ACTION_DIM), dtype=np.float32)
         previous_model[0, :length] = normalized
         from posttrain.model.rtc import prefix_weights

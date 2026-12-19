@@ -98,7 +98,7 @@ class RotationTransform:
 
 
 class Normalizer:
-    valid_modes = ["q99", "mean_std", "min_max", "binary"]
+    valid_modes = ["q99", "q99_unclipped", "mean_std", "min_max", "binary"]
 
     def __init__(self, mode: str, statistics: dict, binary_threshold: float = 0.5):
         self.mode = mode
@@ -113,8 +113,8 @@ class Normalizer:
         ), f"Unexpected input type: {type(x)}. Expected type: {torch.Tensor}"
 
         # Normalize the tensor
-        if self.mode == "q99":
-            # Range of q99 is [-1, 1]
+        if self.mode in ("q99", "q99_unclipped"):
+            # Map the central 98% to [-1, 1].
             q01 = self.statistics["q01"].to(x.dtype)
             q99 = self.statistics["q99"].to(x.dtype)
 
@@ -133,8 +133,8 @@ class Normalizer:
             # Set the normalized values to the original values where q01 == q99
             normalized[..., ~mask] = x[..., ~mask].to(x.dtype)
 
-            # Clip the normalized values to be between -1 and 1
-            normalized = torch.clamp(normalized, -1, 1)
+            if self.mode == "q99":
+                normalized = torch.clamp(normalized, -1, 1)
 
         elif self.mode == "mean_std":
             # Range of mean_std is not fixed, but can be positive or negative
@@ -197,10 +197,13 @@ class Normalizer:
         assert isinstance(
             x, torch.Tensor
         ), f"Unexpected input type: {type(x)}. Expected type: {torch.Tensor}"
-        if self.mode == "q99":
+        if self.mode in ("q99", "q99_unclipped"):
             q01 = self.statistics["q01"].to(x.dtype)
             q99 = self.statistics["q99"].to(x.dtype)
-            return (x + 1) / 2 * (q99 - q01) + q01
+            decoded = (x + 1) / 2 * (q99 - q01) + q01
+            if self.mode == "q99_unclipped":
+                return torch.where(q01 == q99, x, decoded)
+            return decoded
         elif self.mode == "mean_std":
             mean = self.statistics["mean"].to(x.dtype)
             std = self.statistics["std"].to(x.dtype)
@@ -370,7 +373,7 @@ class StateActionTransform(InvertibleModalityTransform):
                     assert len(normalization_statistics["mean"]) == len(
                         normalization_statistics["std"]
                     ), f"Mean and std statistics must have the same length, but got {normalization_statistics['mean']} and {normalization_statistics['std']}"
-                elif normalization_mode == "q99":
+                elif normalization_mode in ("q99", "q99_unclipped"):
                     assert (
                         "q01" in normalization_statistics and "q99" in normalization_statistics
                     ), f"q01 and q99 statistics are required for q99 normalization, but got {normalization_statistics}"
