@@ -38,7 +38,8 @@ We release project resources in stages.
   ☑ <del>Dataset</del><br>
   ☑ <del>Code, including inference code</del><br>
   ☑ <del>Model weights</del><br>
-  ☑ <del>Simulation training & evaluation interface</del>
+  ☑ <del>Simulation training & evaluation interface</del><br>
+  ☐ RTC training support
 </p>
 
 ## 🎬 Real-robot demos
@@ -113,7 +114,7 @@ docs/           Project page assets and static site
 
 See the [Awaken-Mark example](examples/awaken_mark/README.md) to fine-tune Awaken-HI on the [Awaken-Human-Sim](https://huggingface.co/datasets/EngineAI-Embodied/Awaken-Human-Sim) dataset, [run inference with the Policy Server](examples/awaken_mark/README.md#start-the-policy-server), and test the T800 WebSocket v2 endpoint locally without installing a simulator.
 
-Official closed-loop evaluation runs on the separate, closed-source Awaken-Mark platform.
+Official closed-loop evaluation currently runs on the Awaken-Mark platform. We plan to open-source the platform in a future release.
 
 ## 🛠️ Installation
 

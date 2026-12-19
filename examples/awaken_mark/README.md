@@ -280,7 +280,7 @@ ruff format --line-length 110 --check examples/awaken_mark examples/__init__.py
 
 ### Official Awaken-Mark evaluation
 
-Use the local probes to check the policy interface with synthetic observations. Reserve held-out episodes for offline testing. The closed-source Awaken-Mark service runs official closed-loop evaluations. Follow its submission instructions for supported model packages and endpoint requirements.
+Use the local probes to check the policy interface with synthetic observations. Reserve held-out episodes for offline testing. Official closed-loop evaluation currently runs on the Awaken-Mark platform. We plan to open-source the platform in a future release. Follow its submission instructions for supported model packages and endpoint requirements.
 
 ## 📄 License
 
