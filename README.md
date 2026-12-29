@@ -51,7 +51,7 @@ We release project resources in stages.
   ☑ <del>Code, including inference code</del><br>
   ☑ <del>Model weights</del><br>
   ☑ <del>Simulation training & evaluation interface</del><br>
-  ☐ RTC training support
+  ☑ <del>RTC training support</del>
 </p>
 
 ## 🎬 Real-robot demos
@@ -329,6 +329,24 @@ For multi-node training, set `NUM_MACHINES`, `MACHINE_RANK`, `MASTER_ADDR`, and 
 GPUS_PER_NODE=1 PER_DEVICE_BATCH_SIZE=8 bash scripts/train.sh
 ```
 
+### Training-time RTC
+
+To train a prefix-conditioned policy, set the paths above and choose a fresh `RUN_ID`. The [RTC overlay](configs/rtc_humanoid.yaml) keeps up to 10 leading actions clean, assigns them the clean timestep, and computes loss on the remaining valid actions. Ordinary training stays the default.
+
+```bash
+RUN_ID=my-posttrain-rtc RTC_TRAINING=1 bash scripts/train.sh
+```
+
+To resume an interrupted RTC run from its latest checkpoint, reuse the original `RUN_ID`.
+
+```bash
+RUN_ID=my-posttrain-rtc RTC_TRAINING=1 bash scripts/train.sh --trainer.is_resume true
+```
+
+Set `RTC_CONFIG_YAML` to use a custom overlay. The trainer merges `--rtc_config_yaml configs/rtc_humanoid.yaml` after `configs/train_humanoid.yaml` and before command-line overrides. Check that `meta/stats_local_root.json` has matching `__local_root_provenance__` and that the two state grippers are absolute values ordered left then right. Set `RTC_VERIFIED_GRIPPER_SEMANTICS` to record the dataset convention in `rtc_contract.state_gripper_semantics`. This label does not transform the data.
+
+Keep the run's `config.yaml` and `dataset_statistics.json` with the weights. When exporting a trained run with `scripts/export_checkpoint.py`, keep the generated `<checkpoint>.rtc.json` alongside the weights for digest verification.
+
 ## ⚡ Inference
 
 Inference APIs use the following 38-dimensional simulator layout:
@@ -432,6 +450,37 @@ python examples/inference_rtc_infer.py \
 ```
 
 For RTC over WebSocket, start the server with `--rtc_protocol_version 2`. Protocol v2 provides session management, schema validation, and structured errors.
+
+### Trained RTC
+
+Use `posttrain.server.trained_rtc.load_policy` for a trained RTC checkpoint. The first call uses an empty prefix. On the next observation, `executed` is the number of actions already consumed from the previous chunk. Supply exactly the next `delay` queued actions. The returned chunk preserves those commands and starts the new body and gripper plan at `execute_from`.
+
+```python
+from posttrain.server.trained_rtc import load_policy
+
+policy = load_policy(ckpt_path, device="cuda", base_vlm=base_vlm)
+first = policy.infer(image=rgb, state=state_38, prompt=prompt)
+if first["ready"]:
+    delay = policy.delay_steps(first["latency_ms"] / 1000)
+    prefix = None
+    if delay <= policy.max_prefix_steps:
+        prefix = policy.make_prefix(first["actions"], anchor=executed, delay=delay)
+    result = policy.infer(image=rgb_next, state=state_next, prompt=prompt, delay=delay, prefix=prefix)
+    if result["ready"]:
+        execute(result["actions"][result["execute_from"]:])
+```
+
+If the delay exceeds the trained limit, the Python API starts a fresh chunk from step 0 and reports `delay_exceeds_trained_max`. Clear the previous queue before using that chunk. Run the two-call example with a trained checkpoint.
+
+```bash
+python examples/trained_rtc_infer.py --ckpt "$CKPT" --base_vlm "$BASE_VLM" --attn_implementation sdpa
+```
+
+For WebSocket v2, read `rtc.selected_mode` and `rtc.schema_id` from the first frame. Include its `model_instance_id`, a session ID (`session_id`), and a unique `request_id` on each RPC.
+
+1. Send `reset` with `{"rtc_mode": "trained", "execution_mode": "async", "schema_id": "humanoid_abs38_v1"}`.
+2. Add `rtc` to each `infer` payload with `version=2`, `mode="trained"`, `delay_steps=d`, and absolute `previous_actions` of shape `(d, 38)`. Start with `d=0` and an empty array. After the first ready result, use `1 <= d <= rtc.max_prefix_steps` and execute `actions[d:]`.
+3. On overrun, reset with a new session ID and start empty. The wire protocol rejects oversized prefixes and guidance fields. Ordinary checkpoints use `inference` for VJP guidance. Either checkpoint supports a synchronous `off` session.
 
 ## 🧩 Extending the model or data pipeline
 

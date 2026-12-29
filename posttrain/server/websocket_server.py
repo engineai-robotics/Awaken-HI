@@ -167,7 +167,10 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--base_ckpt", default=None)
     parser.add_argument("--lora_adapter", default=None)
     parser.add_argument("--force_lora", action="store_true")
-    parser.add_argument("--rtc_protocol_version", type=int, choices=[1, 2], default=None)
+    parser.add_argument(
+        "--rtc_protocol_version", type=int, choices=[1, 2], default=None,
+        help="Use v2 for trained or inference-time RTC. Version 1 only supports ordinary checkpoints.",
+    )
     parser.add_argument("--idle_timeout", type=int, default=-1)
     parser.add_argument("--log_level", default="INFO")
     add_model_config_args(parser)

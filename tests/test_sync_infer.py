@@ -2,10 +2,8 @@ import json
 
 import numpy as np
 import pytest
-from omegaconf import OmegaConf
 
 from posttrain.model.checkpoint_bundle import RTCError, load_checkpoint_bundle
-from posttrain.model.flow_matching_dit import FlowmatchingActionHead
 from posttrain.server import PolicyService, SyncPolicy, load_sync_policy, ready_for_next
 from posttrain.server.model_loading import load_model, load_vla_model
 
@@ -63,17 +61,15 @@ def test_checkpoint_guard(checkpoint, marker):
         data = {"sidecar": '{"training_rtc": {"enabled": true}}', "malformed": "{", "ambiguous": "{}"}
         checkpoint.with_name(checkpoint.name + ".rtc.json").write_text(data[marker])
     checkpoint.write_bytes(b"must reject before deserialization")
-    for load in (load_checkpoint_bundle, load_model, load_sync_policy, PolicyService):
+    for load in (load_model, PolicyService):
         with pytest.raises(RTCError) as error:
             load(checkpoint)
         assert error.value.code == "RTC_MODE_MISMATCH"
-        assert str(error.value) == "Training-time RTC checkpoints are not supported"
-
-
-def test_head_guard():
-    cfg = OmegaConf.create({"framework": {"action_model": {"rtc": {"enabled": True}}}})
-    with pytest.raises(ValueError, match="Training-time RTC is not supported"):
-        FlowmatchingActionHead(cfg)
+    for load in (load_checkpoint_bundle, load_sync_policy):
+        with pytest.raises(RTCError) as error:
+            load(checkpoint)
+        expected = "RTC_METADATA_INCOMPLETE" if marker == "config" else "RTC_METADATA_INVALID"
+        assert error.value.code == expected
 
 
 @pytest.mark.parametrize("rtc", [False, True])

@@ -1,24 +1,32 @@
-"""Session metadata for ordinary checkpoints."""
-from posttrain.model.checkpoint_bundle import RTCError
+"""Sampler selection and protocol v2 metadata for humanoid checkpoints."""
+from posttrain.model.checkpoint_bundle import RTCError, prefix_encoding
 
 
 def rtc_metadata(bundle):
-    rtc_config = bundle.config.get("framework", {}).get("action_model", {}).get("rtc") or {}
-    no_clip = bundle.config.get("datasets", {}).get("vla_data", {}).get("joint_no_clip") is True
+    trained = bundle.selected_mode == "trained"
+    training = bundle.training_rtc
     return {
         "version": 2, "selection": "auto", "selected_mode": bundle.selected_mode,
-        "source": "checkpoint_config" if "enabled" in rtc_config else "legacy_absent",
-        "method": "vjp_guidance_v1", "sampler_id": "flow_matching_vjp_v1",
-        "supports_empty_prefix": True,
-        "prefix_encoding": "local_root_q99_joint_no_clip_v1" if no_clip else "local_root_q99_clip_v1",
-        "previous_action_dim": 38,
-        "return_layout": "full_chunk",
+        "source": bundle.source, "training_enabled": bundle.training_enabled,
+        "method": training["method"] if trained else "vjp_guidance_v1",
+        "sampler_id": training["sampler_id"] if trained else "flow_matching_vjp_v1",
+        "max_prefix_steps": training.get("max_prefix_steps"),
+        "supports_empty_prefix": True, "prefix_encoding": prefix_encoding(bundle.config),
+        "previous_action_dim": 38, "return_layout": "full_chunk",
         "schema_id": bundle.contract.get("schema_id", "humanoid_abs38_v1"),
     }
 
 
-def validate_sampler(head):
-    if not getattr(head, "supports_rtc", False):
+def validate_sampler(bundle, head):
+    enabled = getattr(getattr(head, "rtc", None), "enabled", False)
+    if enabled != (bundle.selected_mode == "trained"):
+        raise RTCError("RTC_METADATA_CONFLICT", "Action head RTC setting differs from bundle")
+    if enabled:
+        if not getattr(head, "supports_trained_rtc", False):
+            raise RTCError("RTC_BACKEND_UNAVAILABLE", "Action head lacks the trained sampler")
+        if head.rtc.max_prefix_length != bundle.training_rtc["max_prefix_steps"]:
+            raise RTCError("RTC_METADATA_CONFLICT", "Action head prefix range differs from bundle")
+    elif not getattr(head, "supports_rtc", False):
         raise RTCError("RTC_BACKEND_UNAVAILABLE", "Action head does not support VJP guidance")
 
 

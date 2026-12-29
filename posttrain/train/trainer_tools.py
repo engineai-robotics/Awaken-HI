@@ -12,6 +12,8 @@ from accelerate.logging import get_logger
 
 logger = get_logger(__name__)
 
+STEP_CHECKPOINT_RE = re.compile(r"steps_(\d+)_(?:pytorch_model\.pt|model\.safetensors)")
+
 
 def _dist_rank() -> int:
     return dist.get_rank() if dist.is_initialized() else 0
@@ -550,7 +552,7 @@ class TrainerUtils:
         # Collect checkpoints named steps_N_pytorch_model.pt or steps_N_model.safetensors.
         checkpoints = [
             f for f in os.listdir(checkpoint_dir) 
-            if re.match(r"steps_(\d+)_(?:pytorch_model\.pt|model\.safetensors)$", f)
+            if STEP_CHECKPOINT_RE.fullmatch(f)
             and os.path.isfile(os.path.join(checkpoint_dir, f))  # Keep files only.
         ]
 
@@ -561,7 +563,7 @@ class TrainerUtils:
         # Parse the step number and sort.
         try:
             checkpoints_with_steps = [
-                (ckpt, int(re.search(r"steps_(\d+)_(?:pytorch_model\.pt|model\.safetensors)$", ckpt).group(1)))
+                (ckpt, int(STEP_CHECKPOINT_RE.fullmatch(ckpt).group(1)))
                 for ckpt in checkpoints
             ]
         except AttributeError as e:

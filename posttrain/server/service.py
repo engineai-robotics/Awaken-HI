@@ -63,7 +63,8 @@ def build_metadata(policy: HumanoidPolicy) -> dict:
     }
     if getattr(policy, "rtc_protocol_version", None) is not None:
         result.update(model_instance_id=policy.model_instance_id, checkpoint_id=policy.bundle.checkpoint_id,
-                      action_hz=30, action_mode=policy.action_mode, rtc=policy.rtc_capabilities())
+                      action_hz=policy.bundle.contract.get("action_hz", 30),
+                      action_mode=policy.action_mode, rtc=policy.rtc_capabilities())
     return result
 
 

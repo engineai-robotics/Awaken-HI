@@ -51,6 +51,15 @@ def observation(index, fixture):
     }
 
 
+def fixed_lengths(mode, rtc):
+    if mode != "trained":
+        return (4, 12)
+    cap = rtc["max_prefix_steps"]
+    if cap < 1:
+        raise ValueError("Trained parity requires at least one committed step")
+    return (1, cap) if cap > 1 else (1,)
+
+
 def make_server(args):
     import functools
 
@@ -60,8 +69,10 @@ def make_server(args):
     from posttrain.server.service import PolicyService
 
     kwargs = {"rtc_protocol_version": args.protocol} if args.protocol else {}
-    if args.base_vlm:
-        kwargs["model_loader"] = functools.partial(load_model, base_vlm=args.base_vlm)
+    if args.base_vlm or args.attn_implementation:
+        overrides = ([f"framework.qwenvl.attn_implementation={args.attn_implementation}"]
+                     if args.attn_implementation else None)
+        kwargs["model_loader"] = functools.partial(load_model, base_vlm=args.base_vlm, overrides=overrides)
     service = PolicyService(
         str(args.checkpoint), device="cuda", use_bf16=args.bf16, **kwargs
     )
@@ -99,7 +110,6 @@ async def record(args):
             return original(*inputs, **kwargs)
 
         p.model.predict_action = predict
-    schema = "humanoid_abs38_v1"
     async with serve(
         server._handler, "127.0.0.1", 0, max_size=None, compression=None
     ) as ws_server:
@@ -161,7 +171,7 @@ async def record(args):
                 payload = {
                     "rtc_mode": mode,
                     "execution_mode": "sync" if mode == "off" else "async",
-                    "schema_id": schema,
+                    "schema_id": metadata["rtc"]["schema_id"],
                 }
                 if mode == "off":
                     payload["off_reason"] = "sync"
@@ -175,8 +185,11 @@ async def record(args):
             torch.manual_seed(args.seed)
             await infer("off_repeat", a)
             if args.protocol:
+                trained = args.mode == "trained"
+                mode = "trained" if trained else "inference"
+                lengths = fixed_lengths(args.mode, metadata["rtc"])
                 if args.protocol == 2:
-                    await reset("inference")
+                    await reset(mode)
 
                 def context(prev, delay, schedule=None):
                     val = {
@@ -185,38 +198,49 @@ async def record(args):
                         "delay_steps": delay,
                     }
                     if args.protocol == 2:
-                        val["mode"] = "inference"
-                    val["max_guidance_weight"] = 5.0
+                        val["mode"] = mode
+                    if not trained:
+                        val["max_guidance_weight"] = 5.0
                     if schedule:
                         val["prefix_attention_schedule"] = schedule
                     return val
 
                 empty = np.empty((0, 38), np.float32)
                 first = await infer("bootstrap", a, context(empty, 0))
-                await infer(
-                    "own_queue", b, context(first[4:8].copy(), 2)
-                )
-                for i, length in enumerate((4, 12)):
-                    delay = 1 if i == 0 else 3
+                if trained:
+                    queued = min(4, lengths[-1])
+                    anchor = min(4, len(first) - queued)
+                    previous = first[anchor:anchor + queued].copy()
+                    result = await infer("own_queue", b, context(previous, queued))
+                    if not np.array_equal(result[:queued], previous):
+                        raise RuntimeError("Queued commands changed")
+                else:
+                    await infer("own_queue", b, context(first[4:8].copy(), 2))
+                for i, length in enumerate(lengths):
+                    delay = length if trained else (1 if i == 0 else 3)
                     prev = np.repeat(a["state"][None], length, axis=0)
                     prev[:, 0] += np.linspace(0.01, 0.11, length)
                     prev[:, 27] = np.linspace(0.1, 1.45, length)
                     prev[:, 36] = np.linspace(0.1, 0.9, length)
                     forced_noise = torch.randn(
-                        (1, 50, 40),
+                        (1, metadata["action_horizon"], metadata["model_action_dim"]),
                         generator=torch.Generator().manual_seed(args.seed + i),
                     )
-                    await infer(
+                    out = await infer(
                         f"fixed_{length}",
                         b,
                         context(
                             prev,
                             delay,
                             "linear"
-                            if args.protocol == 2 and i == 1
+                            if args.protocol == 2 and not trained and i == 1
                             else None,
                         ),
                     )
+                    if trained:
+                        if not np.array_equal(out[:length], prev):
+                            raise RuntimeError("Committed prefix changed")
+                        arrays[f"fixed_{length}/suffix"] = out[length:].copy()
     run = args.checkpoint.parent.parent
     info = {
         "seed": args.seed,
@@ -232,8 +256,8 @@ async def record(args):
         "head_dtype": str(next(p.model.action_model.parameters()).dtype),
         "vlm_dtype": str(next(p.model.qwen_vl_interface.parameters()).dtype),
         "attn": p.model.qwen_vl_interface.model.config._attn_implementation,
-        "config_sha256": digest(run / "config.yaml"),
-        "stats_sha256": digest(run / "dataset_statistics.json"),
+        "config_sha256": digest(p.bundle.config_path if args.protocol else run / "config.yaml"),
+        "stats_sha256": digest(p.bundle.normalization_path if args.protocol else run / "dataset_statistics.json"),
         "observation_sha256": digest(args.observation)
         if args.observation
         else "synthetic-v1",
@@ -283,7 +307,7 @@ def compare(reference, candidate, report, allowed_metadata=()):
         cases = {"off_native", "off_native_next", "off_repeat"}
         if a["protocol"]:
             cases.update(("bootstrap", "own_queue"))
-            cases.update(("fixed_4", "fixed_12"))
+            cases.update(f"fixed_{n}" for n in fixed_lengths(a["mode"], metadata[0]))
         if set(a["statuses"]) != cases:
             raise ValueError("reference did not exercise all required requests")
         fields = (
@@ -294,6 +318,8 @@ def compare(reference, candidate, report, allowed_metadata=()):
             "actions",
         )
         required = {s + "/" + k for s in cases for k in fields}
+        if a.get("mode") == "trained":
+            required.update(f"fixed_{n}/suffix" for n in fixed_lengths("trained", metadata[0]))
         if a["protocol"]:
             for case, status in a["statuses"].items():
                 expected = case == "own_queue" or case.startswith("fixed_")
@@ -370,9 +396,10 @@ if __name__ == "__main__":
     rec = sub.add_parser("record")
     rec.add_argument("--repo", type=Path, required=True)
     rec.add_argument("--base_vlm", default=None, help="Override framework.qwenvl.base_vlm.")
+    rec.add_argument("--attn_implementation", help="Override the attention backend (for example sdpa).")
     rec.add_argument("--checkpoint", type=Path, required=True)
     rec.add_argument("--protocol", type=int, choices=(0, 1, 2), required=True)
-    rec.add_argument("--mode", choices=("plain", "guided"), required=True)
+    rec.add_argument("--mode", choices=("plain", "guided", "trained"), required=True)
     rec.add_argument("--bf16", action="store_true")
     rec.add_argument("--observation", type=Path)
     rec.add_argument("--seed", type=int, default=42)
@@ -390,7 +417,7 @@ if __name__ == "__main__":
     args = ap.parse_args()
     if args.operation == "compare":
         raise SystemExit(compare(args.reference, args.candidate, args.report, tuple(args.allow_metadata)))
-    if (args.mode == "plain") != (args.protocol == 0):
-        ap.error("plain uses protocol 0; guided uses protocol 1 or 2")
+    if (args.mode == "plain") != (args.protocol == 0) or (args.mode == "trained" and args.protocol != 2):
+        ap.error("Use protocol 0 for plain, 1 or 2 for guided, and 2 for trained")
     sys.path.insert(0, str(args.repo.resolve()))
     asyncio.run(record(args))

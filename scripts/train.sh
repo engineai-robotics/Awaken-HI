@@ -26,6 +26,13 @@ GPUS_PER_NODE=${GPUS_PER_NODE:-8}
 NUM_PROCESSES=$((NUM_MACHINES * GPUS_PER_NODE))
 
 CONFIG_YAML=${CONFIG_YAML:-./configs/train_humanoid.yaml}
+config_args=(--config_yaml "${CONFIG_YAML}")
+if [[ "${RTC_TRAINING:-0}" == "1" || -n "${RTC_CONFIG_YAML:-}" ]]; then
+  config_args+=(--rtc_config_yaml "${RTC_CONFIG_YAML:-./configs/rtc_humanoid.yaml}")
+  RUN_ID=${RUN_ID:-humanoid-vla-posttrain-rtc}
+else
+  RUN_ID=${RUN_ID:-humanoid-vla-posttrain}
+fi
 BASE_VLM=${BASE_VLM:-}
 CHECKPOINT_PATH=${CHECKPOINT_PATH:-}
 DATASET_PATH=${DATASET_PATH:-}
@@ -33,7 +40,6 @@ ROBOT_TYPE=${ROBOT_TYPE:-humanoid_local_root}
 ACTION_CHUNK_SIZE=${ACTION_CHUNK_SIZE:-50}
 DATA_MIX=${DATA_MIX:-}
 EXCLUDE_BAD_EPISODES=${EXCLUDE_BAD_EPISODES:-true}
-RUN_ID=${RUN_ID:-humanoid-vla-posttrain}
 RUN_ROOT_DIR=${RUN_ROOT_DIR:-./playground/Checkpoints}
 PER_DEVICE_BATCH_SIZE=${PER_DEVICE_BATCH_SIZE:-16}
 NUM_WORKERS=${NUM_WORKERS:-4}
@@ -136,7 +142,7 @@ accelerate launch \
   --main_process_ip "${MASTER_ADDR}" \
   --main_process_port "${MASTER_PORT}" \
   "${TRAIN_ENTRYPOINT:-posttrain/train/train.py}" \
-  --config_yaml "${CONFIG_YAML}" \
+  "${config_args[@]}" \
   --framework.qwenvl.base_vlm "${BASE_VLM}" \
   --datasets.vla_data.dataset_path "${DATASET_PATH}" \
   --datasets.vla_data.robot_type "${ROBOT_TYPE}" \

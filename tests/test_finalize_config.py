@@ -1,4 +1,4 @@
-"""Verify _finalize_training persists config.yaml even when no intermediate checkpoint ran."""
+"""Run directory isolation and final checkpoint configuration."""
 
 from __future__ import annotations
 
@@ -183,3 +183,56 @@ def test_finalize_training_non_main_process_skips_writes(tmp_path, monkeypatch):
     assert not (run_dir / "final_model").exists()
     assert not (run_dir / "config.yaml").exists()
     assert waited == [True]
+
+
+def _run_config(root, rtc):
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    cfg = OmegaConf.load(configs / "train_humanoid.yaml")
+    if rtc:
+        cfg = OmegaConf.merge(cfg, OmegaConf.load(configs / "rtc_humanoid.yaml"))
+    cfg.run_root_dir = str(root)
+    return cfg
+
+
+@pytest.mark.parametrize("rtc", [False, True])
+@pytest.mark.parametrize("resume", [False, True])
+def test_run_directory_rejects_mixed_training_modes(tmp_path, monkeypatch, rtc, resume):
+    train = _import_train_module(monkeypatch)
+    original = _run_config(tmp_path, not rtc)
+    cfg = _run_config(tmp_path, rtc)
+    assert cfg.run_id != original.run_id
+    run = train.setup_directories(wrap_config(original))
+    OmegaConf.save(original, run / "config.yaml")
+    _write_dummy_stats(run)
+    cfg.run_id = original.run_id
+    cfg.trainer.is_resume = resume
+    with pytest.raises(ValueError, match="cannot share"):
+        train.setup_directories(wrap_config(cfg))
+
+
+@pytest.mark.parametrize("filename", ["steps_2_pytorch_model.pt", "steps_2_model.safetensors"])
+def test_rtc_resume_requires_matching_interrupted_run(tmp_path, monkeypatch, filename):
+    train = _import_train_module(monkeypatch)
+    cfg = _run_config(tmp_path, True)
+    cfg.run_id = "original-run"
+    cfg.trainer.is_resume = True
+    with pytest.raises(ValueError, match="No RTC run"):
+        train.setup_directories(wrap_config(cfg))
+    cfg.trainer.is_resume = False
+    run = train.setup_directories(wrap_config(cfg))
+    OmegaConf.save(cfg, run / "config.yaml")
+    with pytest.raises(ValueError, match="Existing RTC run"):
+        train.setup_directories(wrap_config(cfg))
+    cfg.trainer.is_resume = True
+    with pytest.raises(ValueError, match="No RTC checkpoint"):
+        train.setup_directories(wrap_config(cfg))
+    (run / "checkpoints" / filename).touch()
+    assert train.setup_directories(wrap_config(cfg)) == run
+    cfg.framework.action_model.rtc.max_prefix_length = 5
+    with pytest.raises(ValueError, match="max_prefix_length"):
+        train.setup_directories(wrap_config(cfg))
+    cfg.framework.action_model.rtc.max_prefix_length = 10
+    (run / "final_model").mkdir()
+    (run / "final_model" / "trainer_state.json").write_text("{}")
+    with pytest.raises(ValueError, match="Completed RTC run"):
+        train.setup_directories(wrap_config(cfg))

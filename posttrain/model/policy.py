@@ -147,6 +147,9 @@ class FlowMatchingPolicy(nn.Module):
             action_diagnostics = getattr(self.action_model, "last_forward_diagnostics", None)
 
         output = {"action_loss": action_loss}
+        rtc_metrics = getattr(self.action_model, "last_rtc_metrics", None)
+        if rtc_metrics:
+            output.update({f"debug/{key}": float(value) for key, value in rtc_metrics.items()})
         if action_diagnostics:
             output.update({f"debug/{key}": value for key, value in action_diagnostics.items()})
         return output
@@ -189,14 +192,15 @@ class FlowMatchingPolicy(nn.Module):
             else None
         )
         sampler_kwargs = {
-            key: kwargs[key] for key in ("rtc", "rtc_legacy", "initial_noise")
+            key: kwargs[key] for key in ("rtc", "rtc_legacy", "action_prefix", "prefix_lengths",
+                                         "initial_noise", "empty_prefix_from_dim")
             if key in kwargs
         }
         with torch.autocast("cuda", dtype=torch.float32):
             pred_actions = self.action_model.predict_action(
                 last_hidden_for_action, state, encoder_attention_mask=backbone_attention_mask, **sampler_kwargs
             )
-        if sampler_kwargs.get("rtc") is not None:
+        if sampler_kwargs.get("rtc") is not None or getattr(getattr(self.action_model, "rtc", None), "enabled", False):
             pred_actions = pred_actions.float()
         return {"normalized_actions": pred_actions.detach().cpu().numpy()}
 

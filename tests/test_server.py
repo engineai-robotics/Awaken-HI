@@ -119,9 +119,9 @@ class TransformTests(unittest.TestCase):
         R_roll = np.array(
             [[1.0, 0.0, 0.0], [0.0, np.cos(roll), -np.sin(roll)], [0.0, np.sin(roll), np.cos(roll)]]
         )
-        R_yaw = yaw_aligned_frame(R_yaw @ R_roll)
-        np.testing.assert_allclose(R_yaw, R_yaw, atol=1e-12)
-        np.testing.assert_allclose(R_yaw[:, 2], [0.0, 0.0, 1.0], atol=1e-12)
+        R_got = yaw_aligned_frame(R_yaw @ R_roll)
+        np.testing.assert_allclose(R_got, R_yaw, atol=1e-12)
+        np.testing.assert_allclose(R_got[:, 2], [0.0, 0.0, 1.0], atol=1e-12)
 
     def test_root_encode_decode_recovers_global_pose(self):
         rng = np.random.default_rng(2)

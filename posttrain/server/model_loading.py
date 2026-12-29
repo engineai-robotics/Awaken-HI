@@ -107,6 +107,7 @@ def load_run_config(
     if OmegaConf.select(cfg, "trainer.pretrained_checkpoint") is not None:
         OmegaConf.update(cfg, "trainer.pretrained_checkpoint", None, force_add=True)
 
+    check_ordinary_config(cfg)
     return cfg
 
 
@@ -157,8 +158,8 @@ def load_model(
     Returns the policy on CPU with ``norm_stats`` attached when available; the
     caller moves it to a device and selects eval mode.
     """
-    check_ordinary_checkpoint(Path(checkpoint_path))
     if bundle is None:
+        check_ordinary_checkpoint(Path(checkpoint_path))
         cfg = load_run_config(
             checkpoint_path, config_yaml=config_yaml, inference_config=inference_config,
             base_vlm=base_vlm, overrides=overrides,
@@ -166,6 +167,8 @@ def load_model(
     else:
         if Path(checkpoint_path).resolve() != bundle.checkpoint_path:
             raise RTCError("RTC_METADATA_CONFLICT", "Bundle belongs to a different checkpoint")
+        if stats_path and Path(stats_path).resolve() != bundle.normalization_path.resolve():
+            raise RTCError("RTC_METADATA_CONFLICT", "RTC statistics override conflicts with checkpoint bundle")
         if config_yaml and Path(config_yaml).resolve() != bundle.config_path.resolve():
             raise RTCError("RTC_METADATA_CONFLICT", "RTC config override conflicts with checkpoint bundle")
         if inference_config or not set(_override_keys(overrides)) <= BUNDLE_OVERRIDE_KEYS:
@@ -181,7 +184,6 @@ def load_model(
             OmegaConf.update(cfg, "framework.qwenvl.base_vlm", str(base_vlm), force_add=True)
         if OmegaConf.select(cfg, "trainer.pretrained_checkpoint") is not None:
             cfg.trainer.pretrained_checkpoint = None
-    check_ordinary_config(cfg)
     model = build_policy(cfg)
     if state_dict is None:
         state_dict = read_checkpoint_file(checkpoint_path)
@@ -212,6 +214,7 @@ def load_vla_model(
     force_lora: bool = False,
     model_loader: ModelLoader | None = None,
     rtc: bool = False,
+    expected_rtc_mode: str | None = None,
     stats_path: str | None = None,
 ):
     """Load a plain full checkpoint or a PEFT-LoRA checkpoint (merged).
@@ -221,6 +224,7 @@ def load_vla_model(
         base_ckpt: Base full checkpoint for a LoRA run (default: run config).
         lora_adapter: Optional PEFT adapter dir (auto-discovers sibling adapter).
         force_lora: Force the LoRA merge path even if no peft keys are detected.
+        expected_rtc_mode: Optional sampler required by the caller before loading weights.
         model_loader: Builder used to construct the policy; defaults to
             :func:`load_model`.
 
@@ -229,7 +233,20 @@ def load_vla_model(
     """
     loader: ModelLoader = model_loader or load_model
     ckpt_path = Path(ckpt_path)
-    check_ordinary_checkpoint(ckpt_path)
+    bundle = None
+    if not rtc:
+        check_ordinary_checkpoint(ckpt_path)
+    elif not (force_lora or lora_adapter):
+        # Only an unmarked adapter can inherit normalization from its base run.
+        # Check every declaration before reading a potentially large archive.
+        if ((ckpt_path.parent.parent / STATS_FILENAME).exists()
+                or ckpt_path.with_name(ckpt_path.name + ".rtc.json").exists()
+                or ckpt_path.with_suffix(".rtc.json").exists()):
+            bundle = load_checkpoint_bundle(ckpt_path)
+            if expected_rtc_mode and bundle.selected_mode != expected_rtc_mode:
+                raise RTCError("RTC_MODE_MISMATCH", f"This loader requires {expected_rtc_mode} RTC weights")
+        else:
+            check_ordinary_checkpoint(ckpt_path)
     state_dict = read_checkpoint_file(ckpt_path)
     is_lora = force_lora or bool(lora_adapter) or state_dict_has_lora(state_dict)
 
@@ -243,13 +260,15 @@ def load_vla_model(
 
     if not is_lora:
         if rtc:
-            bundle = load_checkpoint_bundle(ckpt_path)
+            bundle = bundle or load_checkpoint_bundle(ckpt_path)
             if stats_path and Path(stats_path).resolve() != bundle.normalization_path.resolve():
                 raise RTCError("RTC_METADATA_CONFLICT", "RTC normalization override conflicts with checkpoint bundle")
             return load_rtc_model(bundle, state_dict), False
         logger.info("Loading full checkpoint: %s", ckpt_path)
         return _call_loader(loader, str(ckpt_path), state_dict), False
 
+    if expected_rtc_mode == "trained" or (bundle and bundle.selected_mode == "trained"):
+        raise RTCError("RTC_BACKEND_UNAVAILABLE", "Trained RTC does not support LoRA merging")
     adapter_dir = Path(lora_adapter) if lora_adapter else discover_lora_adapter(ckpt_path)
     run_cfg = ckpt_path.parent.parent / RUN_CONFIG_FILENAME
     rank, alpha = read_lora_scaling(adapter_dir, run_cfg if run_cfg.exists() else None)

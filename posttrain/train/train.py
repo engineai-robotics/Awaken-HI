@@ -48,6 +48,7 @@ from posttrain.data.loader import build_dataloader
 from posttrain.model.config_compat import upgrade_legacy_keys
 from posttrain.model.policy import build_policy
 from posttrain.train.algorithms import build_algorithm
+from posttrain.train.rtc_manifest import save_training_checkpoint, validate_rtc_training_inputs
 from posttrain.train.eval_action_mse import (
     ActionMseAccumulator,
     accumulate_sample_mse,
@@ -64,7 +65,12 @@ from posttrain.train.optimizer_step import (
 )
 from posttrain.train.wandb_logging import finish_wandb, init_wandb, log_wandb
 from posttrain.train.config_tracker import AccessTrackedConfig, wrap_config
-from posttrain.train.trainer_tools import TrainerUtils, build_param_lr_groups, normalize_dotlist_args
+from posttrain.train.trainer_tools import (
+    STEP_CHECKPOINT_RE,
+    TrainerUtils,
+    build_param_lr_groups,
+    normalize_dotlist_args,
+)
 
 
 def should_run_evaluation(step, interval, *, optimizer_step_completed, last_eval_step):
@@ -89,14 +95,48 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 logger = get_logger(__name__)
 
 
+def check_run_directory(cfg, output_dir: Path) -> None:
+    """Check the run before the dataloader writes shared normalization statistics."""
+    cfg = cfg.unwrap() if isinstance(cfg, AccessTrackedConfig) else cfg
+    rtc = OmegaConf.select(cfg, "framework.action_model.rtc.enabled", default=False)
+    config_path = output_dir / "config.yaml"
+    steps = output_dir / "checkpoints"
+    has_final = any((output_dir / "final_model").glob("*"))
+    if not config_path.is_file():
+        if has_final or any(steps.glob("*")) or (output_dir / "dataset_statistics.json").exists():
+            raise ValueError(f"Missing run config in {output_dir}. Choose a new RUN_ID.")
+        if rtc and cfg.trainer.is_resume:
+            raise ValueError(f"No RTC run in {output_dir}. Set RUN_ID to the interrupted run.")
+        return
+
+    saved = OmegaConf.load(config_path)
+    if rtc != OmegaConf.select(saved, "framework.action_model.rtc.enabled", default=False):
+        raise ValueError(f"SFT and RTC cannot share {output_dir}. Choose a new RUN_ID.")
+    if not rtc:
+        return
+    if has_final:
+        raise ValueError(f"Completed RTC run in {output_dir}. Choose a new RUN_ID.")
+    if not cfg.trainer.is_resume:
+        raise ValueError(f"Existing RTC run in {output_dir}. Choose a new RUN_ID or set --trainer.is_resume true.")
+    if not any(STEP_CHECKPOINT_RE.fullmatch(p.name) and p.is_file() for p in steps.glob("steps_*")):
+        raise ValueError(f"No RTC checkpoint in {steps}. Check RUN_ID.")
+    for key, default in (("framework.action_model.rtc.max_prefix_length", 10), ("rtc_contract", None)):
+        if OmegaConf.select(cfg, key, default=default) != OmegaConf.select(saved, key, default=default):
+            raise ValueError(f"Changed {key} in {output_dir}. Choose a new RUN_ID.")
+
+
 def setup_directories(cfg) -> Path:
     """Create output directory and checkpoint directory."""
     cfg.output_dir = os.path.join(cfg.run_root_dir, cfg.run_id)
     output_dir = Path(cfg.output_dir)
+    check_run_directory(cfg, output_dir)
 
     if not dist.is_initialized() or dist.get_rank() == 0:
         os.makedirs(output_dir, exist_ok=True)
         os.makedirs(output_dir / "checkpoints", exist_ok=True)
+    if dist.is_initialized():
+        # Finish all directory checks before rank zero can publish statistics.
+        dist.barrier()
 
     return output_dir
 
@@ -318,6 +358,8 @@ def setup_optimizer_and_scheduler(model, cfg) -> Tuple[torch.optim.Optimizer, to
 
 
 class VLATrainer(TrainerUtils):
+    rtc_training = False
+
     # Grad-norm monitoring module registry: metric key -> attribute path on the
     # unwrapped model. Add/remove modules here without touching the train loop.
     # Paths that do not exist on a given framework are skipped safely, so this
@@ -341,6 +383,7 @@ class VLATrainer(TrainerUtils):
         vla_eval_dataloaders=None,
     ):
         self.config = cfg
+        self.rtc_training = cfg.framework.action_model.get("rtc", {}).get("enabled", False)
         self.algorithm = build_algorithm(cfg)
         self.model = model
         self.vla_train_dataloader = vla_train_dataloader
@@ -549,6 +592,9 @@ class VLATrainer(TrainerUtils):
         for key in ("action_dit_loss", "total_loss", "data_time", "model_time"):
             if key in metrics:
                 self._tb_add_scalar(key, metrics[key], step)
+        for key, value in metrics.items():
+            if key.startswith("debug/rtc_"):
+                self._tb_add_scalar(key, value, step)
         # actual applied LRs (vlm / action expert).
         for tag, value in self._tb_lr_metrics().items():
             self._tb_add_scalar(tag, value, step)
@@ -613,7 +659,28 @@ class VLATrainer(TrainerUtils):
         self.accelerator.load_state(checkpoint_path)
         self.accelerator.print(f"Resumed from checkpoint: {checkpoint_path}")
 
+    def _write_model_weights(self, state_dict, directory, prefix):
+        save_format = getattr(self.config.trainer, "save_format", "pt")
+        if save_format not in ("safetensors", "pt"):
+            raise ValueError(f"Unsupported save_format `{save_format}`. Expected `pt` or `safetensors`.")
+        filename = prefix + ("model.safetensors" if save_format == "safetensors" else "pytorch_model.pt")
+        path = Path(directory) / filename
+        if self.rtc_training:
+            save_training_checkpoint(
+                state_dict, path, config=self.config, model=self.accelerator.unwrap_model(self.model),
+                normalization=Path(self.config.output_dir) / "dataset_statistics.json",
+            )
+        elif save_format == "safetensors":
+            from safetensors.torch import save_file
+            save_file(state_dict, str(path))
+        else:
+            torch.save(state_dict, path)
+        return path
+
     def _save_accessed_config(self):
+        if self.rtc_training:
+            # The RTC writer has already published the complete, resolved run config.
+            return
         if isinstance(self.config, AccessTrackedConfig):
             logger.info("📊 Saving accessed configuration...")
             output_dir = Path(self.config.output_dir)
@@ -627,17 +694,9 @@ class VLATrainer(TrainerUtils):
         # ZeRO-3 state gathering requires every rank to participate.
         state_dict = self.accelerator.get_state_dict(self.model)
         if self.accelerator.is_main_process:
-            save_format = getattr(self.config.trainer, "save_format", "pt")
-            checkpoint_path = os.path.join(self.checkpoint_dir, f"steps_{self.completed_steps}")
-
-            if save_format == "safetensors":
-                from safetensors.torch import save_file
-
-                save_file(state_dict, checkpoint_path + "_model.safetensors")
-            elif save_format == "pt":
-                torch.save(state_dict, checkpoint_path + "_pytorch_model.pt")
-            else:
-                raise ValueError(f"Unsupported save_format `{save_format}`. Expected `pt` or `safetensors`.")
+            checkpoint_path = self._write_model_weights(
+                state_dict, self.checkpoint_dir, f"steps_{self.completed_steps}_"
+            )
 
             summary_data = {"steps": self.completed_steps}
             with open(os.path.join(self.config.output_dir, "summary.jsonl"), "a") as f:
@@ -1466,17 +1525,9 @@ class VLATrainer(TrainerUtils):
         # ZeRO-3 state gathering requires every rank to participate.
         state_dict = self.accelerator.get_state_dict(self.model)
         if self.accelerator.is_main_process:
-            save_format = getattr(self.config.trainer, "save_format", "pt")
             final_checkpoint = os.path.join(self.config.output_dir, "final_model")
             os.makedirs(final_checkpoint, exist_ok=True)
-            if save_format == "safetensors":
-                from safetensors.torch import save_file
-
-                save_file(state_dict, os.path.join(final_checkpoint, "model.safetensors"))
-            elif save_format == "pt":
-                torch.save(state_dict, os.path.join(final_checkpoint, "pytorch_model.pt"))
-            else:
-                raise ValueError(f"Unsupported save_format `{save_format}`. Expected `pt` or `safetensors`.")
+            self._write_model_weights(state_dict, final_checkpoint, "")
             (Path(final_checkpoint) / "trainer_state.json").write_text(
                 json.dumps({"global_step": int(self.completed_steps)}, indent=2) + "\n",
                 encoding="utf-8",
@@ -1495,7 +1546,9 @@ class VLATrainer(TrainerUtils):
 def main(cfg) -> None:
     logger.info("VLA Training :: Warming Up")
 
-    cfg = wrap_config(upgrade_legacy_keys(cfg))
+    cfg = upgrade_legacy_keys(cfg)
+    validate_rtc_training_inputs(cfg)
+    cfg = wrap_config(cfg)
     logger.info("✅ Configuration wrapped for access tracking")
 
     output_dir = setup_directories(cfg=cfg)
@@ -1535,9 +1588,12 @@ if __name__ == "__main__":
         default="configs/train_humanoid.yaml",
         help="Path to YAML config",
     )
+    parser.add_argument("--rtc_config_yaml", help="Optional RTC overlay applied before CLI overrides.")
     args, clipargs = parser.parse_known_args()
 
     cfg = OmegaConf.load(args.config_yaml)
+    if args.rtc_config_yaml:
+        cfg = OmegaConf.merge(cfg, OmegaConf.load(args.rtc_config_yaml))
     dotlist = normalize_dotlist_args(clipargs)
     cli_cfg = OmegaConf.from_dotlist(dotlist)
     cfg = OmegaConf.merge(cfg, cli_cfg)

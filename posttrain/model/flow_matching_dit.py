@@ -38,6 +38,10 @@ from posttrain.model.dit.action_encoder import (
 
 from posttrain.model.dit.cross_attention import DiT, SelfAttentionTransformer
 from posttrain.model.dit.attention_mask import prepare_vlm_attention_mask
+from posttrain.model.dit.rtc import (
+    RTCConfig, make_prefix_mask, prepare_inference_prefix, prepend_condition_timesteps,
+    sample_prefix_lengths, token_timesteps,
+)
 from posttrain.model.rtc import guided_velocity
 from posttrain.model.dit.state_dropout import StateConditionDropout
 
@@ -93,7 +97,7 @@ class ActionEncoder(nn.Module):
     def forward(self, actions, timesteps):
         """
         actions:   shape (B, T, action_dim)
-        timesteps: shape (B,)  -- a single scalar per batch item
+        timesteps: shape (B,) or (B, T) for token-level conditioning
         returns:   shape (B, T, hidden_size)
         """
         B, T, _ = actions.shape
@@ -104,10 +108,8 @@ class ActionEncoder(nn.Module):
         if timesteps.dim() == 1 and timesteps.shape[0] == B:
             # shape (B,) => (B,T)
             timesteps = timesteps.unsqueeze(1).expand(-1, T)
-        else:
-            raise ValueError(
-                "Expected `timesteps` to have shape (B,) so we can replicate across T."
-            )
+        elif timesteps.shape != (B, T):
+            raise ValueError("Expected timesteps to have shape (B,) or (B,T)")
 
         # 2) Standard action MLP step for shape => (B, T, w)
         a_emb = self.layer1(actions)
@@ -233,6 +235,7 @@ DiTConfig = {
 
 class FlowmatchingActionHead(nn.Module):
     supports_rtc = True
+    supports_trained_rtc = True
 
     def __init__(
         self,
@@ -240,8 +243,6 @@ class FlowmatchingActionHead(nn.Module):
     ):
         super().__init__()
         config = full_config.framework.action_model
-        if getattr(getattr(config, "rtc", None), "enabled", False) is True:
-            raise ValueError("Training-time RTC is not supported")
         self.state_feature_dropout = StateConditionDropout(getattr(config, "state_dropout_prob", 0.0))
         self.hidden_size = config.hidden_size
         self.full_config = full_config
@@ -281,6 +282,8 @@ class FlowmatchingActionHead(nn.Module):
         self.beta_dist = Beta(config.noise_beta_alpha, config.noise_beta_beta)
         self.num_timestep_buckets = config.num_timestep_buckets
         self.config = config
+        self.rtc = RTCConfig.from_config(getattr(config, "rtc", None), self.action_horizon)
+        self.last_rtc_metrics = None
         # Optional fp32 stability path for the action head (config-gated, default off).
         self.use_stability_fixes = bool(getattr(config, "use_action_head_stability", False))
         self.last_forward_diagnostics = None
@@ -325,6 +328,24 @@ class FlowmatchingActionHead(nn.Module):
 
         # Convert (continuous) t -> discrete if needed
         t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
+        global_timesteps = t_discretized
+        if self.rtc.enabled:
+            lengths = sample_prefix_lengths(actions, action_mask, self.rtc.max_prefix_length)
+            prefix_mask = make_prefix_mask(lengths, actions.shape[1])
+            noisy_trajectory = torch.where(prefix_mask[..., None], actions, noisy_trajectory)
+            t_discretized = token_timesteps(global_timesteps, prefix_mask, self.num_timestep_buckets)
+            postfix_mask = ~prefix_mask
+            if action_mask is None:
+                action_mask = postfix_mask
+            elif action_mask.ndim == 3:
+                action_mask = action_mask * postfix_mask[..., None]
+            else:
+                action_mask = action_mask * postfix_mask
+            self.last_rtc_metrics = {
+                "rtc_prefix_length_mean": lengths.float().mean().detach(),
+                "rtc_prefix_length_max": lengths.max().detach(),
+                "rtc_supervision_weight_sum": action_mask.sum().detach(),
+            }
         noisy_input = noisy_trajectory.to(compute_dtype) if compute_dtype is not None else noisy_trajectory
         action_features = self.action_encoder(noisy_input, t_discretized)
 
@@ -351,13 +372,18 @@ class FlowmatchingActionHead(nn.Module):
         sa_embs = torch.cat((state_features, future_tokens, action_features), dim=1) \
             if state_features is not None else torch.cat((future_tokens, action_features), dim=1)
 
+        dit_timesteps = (
+            prepend_condition_timesteps(t_discretized, global_timesteps,
+                                        sa_embs.shape[1] - actions.shape[1])
+            if self.rtc.enabled else t_discretized
+        )
         # Join VLM features with state and action embedding along sequence dimension.
         encoder_hidden_states = vl_embs.to(compute_dtype) if compute_dtype is not None else vl_embs
         model_output = self.model(
             hidden_states=sa_embs,
             encoder_hidden_states=encoder_hidden_states,
             encoder_attention_mask=encoder_attention_mask,
-            timestep=t_discretized,
+            timestep=dit_timesteps,
             return_all_hidden_states=False,  # NOTE (YL): not using flare now
         )
         pred = self.action_decoder(model_output)
@@ -413,9 +439,23 @@ class FlowmatchingActionHead(nn.Module):
         rtc=None,
         initial_noise=None,
         rtc_legacy=False,
+        action_prefix=None,
+        prefix_lengths=None,
+        empty_prefix_from_dim: int | None = None,
     ) -> torch.Tensor:
-        """Denoise actions; optional VJP guidance uses absolute history in model space."""
-        if rtc_legacy or rtc is not None:
+        """Denoise actions with either VJP guidance or a clean trained prefix."""
+        if empty_prefix_from_dim is not None and (
+            action_prefix is None or type(empty_prefix_from_dim) is not int
+            or not 0 < empty_prefix_from_dim < self.config.action_dim
+        ):
+            raise ValueError("empty_prefix_from_dim requires an action prefix and an interior action index")
+        if rtc is not None and (self.rtc.enabled or action_prefix is not None or prefix_lengths is not None):
+            raise ValueError("VJP RTC and trained prefix conditioning are mutually exclusive")
+        if self.rtc.enabled:
+            vl_embs = vl_embs.to(dtype=self.dtype)
+            state = state.to(dtype=self.dtype) if state is not None else None
+            encoder_attention_mask = prepare_vlm_attention_mask(encoder_attention_mask, vl_embs)
+        elif rtc_legacy or rtc is not None:
             # Ordinary post inference masks padding; the legacy RTC service never did.
             encoder_attention_mask = None
         else:
@@ -436,8 +476,6 @@ class FlowmatchingActionHead(nn.Module):
             state = state.detach().to(dtype=self.dtype) if state is not None else None
             previous = torch.as_tensor(rtc["previous"], device=vl_embs.device, dtype=vl_embs.dtype).detach().clone()
             weights = torch.as_tensor(rtc["weights"], device=vl_embs.device, dtype=vl_embs.dtype).detach().clone()
-            if self.config.action_horizon != self.action_horizon or self.num_inference_timesteps <= 0:
-                raise ValueError("RTC requires consistent horizon and positive denoising steps")
         # Set initial actions as the sampled noise.
         batch_size = vl_embs.shape[0]
         device = vl_embs.device
@@ -452,10 +490,28 @@ class FlowmatchingActionHead(nn.Module):
             if supplied.shape != actions.shape or not torch.isfinite(supplied).all():
                 raise ValueError("initial_noise must be finite with shape (B,H,D)")
             actions = supplied.clone()
+        prefix, prefix_mask = prepare_inference_prefix(action_prefix, prefix_lengths, actions, self.rtc)
+        if self.config.action_horizon != self.action_horizon or self.num_inference_timesteps <= 0:
+            raise ValueError("Sampler requires consistent horizon and positive denoising steps")
         num_steps = self.num_inference_timesteps
         dt = 1.0 / num_steps
 
         state_features = self.state_encoder(state) if state is not None else None
+        if empty_prefix_from_dim is not None:
+            # Same observation and noise, two histories. The second half of the
+            # batch denoises with an empty prefix at every action step.
+            actions = torch.cat((actions, actions), dim=0)
+            prefix = torch.cat((prefix, prefix), dim=0)
+            prefix_mask = torch.cat((prefix_mask, torch.zeros_like(prefix_mask)), dim=0)
+            vl_embs = torch.cat((vl_embs, vl_embs), dim=0)
+            if state_features is not None:
+                state_features = torch.cat((state_features, state_features), dim=0)
+            if encoder_attention_mask is not None:
+                encoder_attention_mask = torch.cat((encoder_attention_mask, encoder_attention_mask), dim=0)
+            batch_size = actions.shape[0]
+
+        if self.rtc.enabled and prefix_mask is None:
+            prefix_mask = torch.zeros(actions.shape[:2], device=device, dtype=torch.bool)
 
         # Run denoising steps.
         for t in range(num_steps):
@@ -466,6 +522,11 @@ class FlowmatchingActionHead(nn.Module):
             timesteps_tensor = torch.full(
                 size=(batch_size,), fill_value=t_discretized, device=device
             )
+            global_timesteps = timesteps_tensor
+            if self.rtc.enabled:
+                timesteps_tensor = token_timesteps(global_timesteps, prefix_mask, self.num_timestep_buckets)
+                if prefix is not None:
+                    actions = torch.where(prefix_mask[..., None], prefix, actions)
 
             def velocity_fn(action_input):
                 action_features = self.action_encoder(action_input, timesteps_tensor)
@@ -480,11 +541,16 @@ class FlowmatchingActionHead(nn.Module):
                 sa_embs = torch.cat((state_features, future_tokens, action_features), dim=1) \
                     if state_features is not None else torch.cat((future_tokens, action_features), dim=1)
 
+                dit_timesteps = (
+                    prepend_condition_timesteps(timesteps_tensor, global_timesteps,
+                                                sa_embs.shape[1] - actions.shape[1])
+                    if self.rtc.enabled else timesteps_tensor
+                )
                 # Run model forward.
                 model_output = self.model(
                     hidden_states=sa_embs,
                     encoder_hidden_states=vl_embs,
-                    timestep=timesteps_tensor,
+                    timestep=dit_timesteps,
                     encoder_attention_mask=encoder_attention_mask,
                 )
                 pred = self.action_decoder(model_output)
@@ -501,6 +567,12 @@ class FlowmatchingActionHead(nn.Module):
 
             # Update actions using euler integration.
             actions = actions + dt * pred_velocity
+            if prefix is not None:
+                actions = torch.where(prefix_mask[..., None], prefix, actions)
+        if empty_prefix_from_dim is not None:
+            conditioned, unconditioned = actions.chunk(2, dim=0)
+            return torch.cat((conditioned[..., :empty_prefix_from_dim],
+                              unconditioned[..., empty_prefix_from_dim:]), dim=-1)
         return actions
 
     @property

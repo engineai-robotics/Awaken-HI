@@ -222,6 +222,7 @@ def load_policy(ckpt_path, *, device="cuda", use_bf16=True, model_loader=None, b
         use_bf16=use_bf16,
         model_loader=model_loader,
         rtc_protocol_version=2,
+        expected_rtc_mode="inference",
         **kwargs,
     )
     return InferenceRTCPolicy(policy)

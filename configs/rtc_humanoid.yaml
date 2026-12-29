@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 EngineAI.
+# SPDX-License-Identifier: Apache-2.0
+
+# Overlay for configs/train_humanoid.yaml. Use RTC_TRAINING=1 with scripts/train.sh.
+# Override RTC_VERIFIED_GRIPPER_SEMANTICS if the dataset uses a different state convention.
+run_id: humanoid_vla_posttrain_rtc
+framework:
+  action_model:
+    rtc:
+      enabled: true
+      max_prefix_length: 10
+rtc_contract:
+  action_horizon: 50
+  action_hz: 30
+  external_action_dim: 38
+  model_action_dim: 40
+  state_dim: 37
+  action_mode: abs
+  quat_order: wxyz
+  schema_id: humanoid_abs38_v1
+  state_gripper_semantics: ${oc.env:RTC_VERIFIED_GRIPPER_SEMANTICS,left_then_right_absolute}

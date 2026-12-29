@@ -42,9 +42,11 @@ class TimestepEncoder(nn.Module):
 
     def forward(self, timesteps):
         dtype = next(self.parameters()).dtype
-        timesteps_proj = self.time_proj(timesteps).to(dtype)
-        timesteps_emb = self.timestep_embedder(timesteps_proj)  # (N, D)
-        return timesteps_emb
+        if timesteps.ndim not in (1, 2):
+            raise ValueError("timesteps must have shape (B,) or (B,T)")
+        timesteps_proj = self.time_proj(timesteps.reshape(-1)).to(dtype)
+        timesteps_emb = self.timestep_embedder(timesteps_proj)
+        return timesteps_emb.reshape(*timesteps.shape, -1)
 
 
 class AdaLayerNorm(nn.Module):
@@ -82,10 +84,12 @@ class AdaLayerNorm(nn.Module):
         temb: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         modulation = self.linear(self.silu(temb))
-        scale, shift = modulation.chunk(2, dim=1)
+        scale, shift = modulation.chunk(2, dim=-1)
         scale = apply_smooth_tanh_bound(scale, self.scale_tanh_max)
         shift = apply_smooth_tanh_bound(shift, self.shift_tanh_max)
-        x = self.norm(x) * (1 + scale[:, None]) + shift[:, None]
+        if temb.ndim == 2:
+            scale, shift = scale[:, None], shift[:, None]
+        x = self.norm(x) * (1 + scale) + shift
         return x
 
 
@@ -313,7 +317,12 @@ class DiT(ModelMixin, ConfigMixin):
         return_all_hidden_states: bool = False,
         encoder_attention_mask=None
     ):
-        # Encode timesteps
+        # Scalar conditioning preserves legacy behavior; RTC supplies one t per
+        # state/future/action token through every adaptive norm and output norm.
+        if timestep is None or tuple(timestep.shape) not in (
+            (hidden_states.shape[0],), tuple(hidden_states.shape[:2])
+        ):
+            raise ValueError("DiT timestep must match batch or batch/token shape")
         temb = self.timestep_encoder(timestep)
 
         # Process through transformer blocks - single pass through the blocks
@@ -344,10 +353,12 @@ class DiT(ModelMixin, ConfigMixin):
 
         # Output processing
         conditioning = temb
-        shift, scale = self.proj_out_1(F.silu(conditioning)).chunk(2, dim=1)
+        shift, scale = self.proj_out_1(F.silu(conditioning)).chunk(2, dim=-1)
         shift = apply_smooth_tanh_bound(shift, self.adaln_shift_tanh_max)
         scale = apply_smooth_tanh_bound(scale, self.adaln_scale_tanh_max)
-        hidden_states = self.norm_out(hidden_states) * (1 + scale[:, None]) + shift[:, None]
+        if conditioning.ndim == 2:
+            scale, shift = scale[:, None], shift[:, None]
+        hidden_states = self.norm_out(hidden_states) * (1 + scale) + shift
         if return_all_hidden_states:
             return self.proj_out_2(hidden_states), all_hidden_states
         else:

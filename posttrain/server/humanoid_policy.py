@@ -138,6 +138,7 @@ class HumanoidPolicy:
         force_lora: bool = False,
         model_loader: ModelLoader | None = None,
         rtc_protocol_version: int | None = None,
+        expected_rtc_mode: str | None = None,
     ) -> None:
         if quat_order not in ("wxyz", "xyzw"):
             raise ValueError(f"quat_order must be 'wxyz' or 'xyzw', got {quat_order!r}")
@@ -165,6 +166,7 @@ class HumanoidPolicy:
             force_lora=force_lora,
             model_loader=model_loader,
             rtc=rtc_protocol_version is not None,
+            expected_rtc_mode="inference" if rtc_protocol_version == 1 else expected_rtc_mode,
             stats_path=stats_path,
         )
         self.used_lora = used_lora
@@ -174,7 +176,10 @@ class HumanoidPolicy:
             self.action_mode = self.bundle.config.get("datasets", {}).get("vla_data", {}).get("action_mode", "abs")
             self.action_mode = {"absolute": "abs", "relative": "rel"}.get(self.action_mode, self.action_mode)
             self.action_horizon = int(head.action_horizon)
-            self.rtc_supported = self.action_mode == "abs" and getattr(head, "supports_rtc", False)
+            trained = self.bundle.selected_mode == "trained"
+            if trained or getattr(getattr(head, "rtc", None), "enabled", False):
+                validate_sampler(self.bundle, head)
+            self.rtc_supported = self.action_mode == "abs" and (trained or getattr(head, "supports_rtc", False))
             if self.action_horizon <= 0:
                 raise RTCError("RTC_BACKEND_UNAVAILABLE", "Action horizon must be positive")
             validate_policy_contract(self.bundle, quat_order=quat_order, horizon=self.action_horizon,
@@ -424,6 +429,29 @@ class HumanoidPolicy:
             "action_modes": ["abs"] if self.rtc_supported else [],
         }
 
+    def _encode_rtc_history(self, previous, pos, quat_wxyz):
+        """Convert absolute commands to normalized actions relative to this observation."""
+        quat = previous[:, SIM_QUAT_SLICE]
+        if self.quat_order == "xyzw":
+            quat = quat[:, [3, 0, 1, 2]]
+        if (np.linalg.norm(quat, axis=-1) < 1e-6).any():
+            raise RTCError("INVALID_PREFIX", "RTC history has a degenerate quaternion")
+        dp, rot6d, _, _ = encode_local_root_from_reference(
+            previous[:, SIM_POS_SLICE], quat, pos, quat_wxyz,
+        )
+        dof = previous[:, SIM_DOF_SLICE]
+        if self.right_shoulder_pitch_coords == "sim":
+            dof = self._flip_shoulder_pitch_dof(dof)
+        raw = np.concatenate([dp, rot6d, dof, previous[:, SIM_GRIP_SLICE]], axis=-1)
+        normalized = self._normalize_masked(raw, self.action_q01, self.action_q99, self.action_mask)
+        unclipped = raw.copy()
+        mask = self.action_mask
+        unclipped[:, mask] = 2 * (raw[:, mask] - self.action_q01[mask]) / (
+            self.action_q99[mask] - self.action_q01[mask]
+        ) - 1
+        clip_delta = np.maximum(np.abs(unclipped[:, self._clip_mask(mask)]) - 1, 0)
+        return normalized, clip_delta
+
     def _prepare_rtc(self, context, request_id, pos, quat_wxyz):
         """Convert valid absolute history into this observation's model frame."""
         status = {"version": 1, "applied": False, "reason": "disabled"}
@@ -438,7 +466,7 @@ class HumanoidPolicy:
             raise ValueError(f"rtc fields must be exactly {sorted(required)}")
         if type(context["version"]) is not int or context["version"] != 1:
             raise ValueError("unsupported rtc version")
-        validate_sampler(self.model.action_model)
+        validate_sampler(self.bundle, self.model.action_model)
         if not self.rtc_supported:
             raise RTCError("RTC_BACKEND_UNAVAILABLE", "RTC requires a flow-matching action head with absolute actions")
         delay = context["delay_steps"]
@@ -460,25 +488,7 @@ class HumanoidPolicy:
             return None, status
         if delay >= length:
             raise ValueError("RTC history does not cover delay_steps; rebuild context")
-        quat = previous[:, SIM_QUAT_SLICE]
-        if self.quat_order == "xyzw":
-            quat = quat[:, [3, 0, 1, 2]]
-        if (np.linalg.norm(quat, axis=-1) < 1e-6).any():
-            raise ValueError("RTC history has a degenerate quaternion")
-        dp, rot6d, _, _ = encode_local_root_from_reference(
-            previous[:, SIM_POS_SLICE], quat, pos, quat_wxyz,
-        )
-        dof = previous[:, SIM_DOF_SLICE]
-        if self.right_shoulder_pitch_coords == "sim":
-            dof = self._flip_shoulder_pitch_dof(dof)
-        raw = np.concatenate([dp, rot6d, dof, previous[:, SIM_GRIP_SLICE]], axis=-1)
-        normalized = self._normalize_masked(raw, self.action_q01, self.action_q99, self.action_mask)
-        unclipped = raw.copy()
-        mask = self.action_mask
-        unclipped[:, mask] = 2 * (raw[:, mask] - self.action_q01[mask]) / (
-            self.action_q99[mask] - self.action_q01[mask]
-        ) - 1
-        clip_delta = np.maximum(np.abs(unclipped[:, self._clip_mask(mask)]) - 1, 0)
+        normalized, clip_delta = self._encode_rtc_history(previous, pos, quat_wxyz)
         previous_model = np.zeros((1, self.action_horizon, MODEL_ACTION_DIM), dtype=np.float32)
         previous_model[0, :length] = normalized
         from posttrain.model.rtc import prefix_weights
@@ -529,10 +539,10 @@ class HumanoidPolicy:
     def reset(self, payload: dict | None = None) -> dict:
         if self.rtc_protocol_version == 2 and payload is not None:
             validate_session_config(payload, self._rtc_metadata)
-            if payload["rtc_mode"] == "inference":
-                validate_sampler(self.model.action_model)
+            if payload["rtc_mode"] != "off":
+                validate_sampler(self.bundle, self.model.action_model)
                 if not self.rtc_supported:
-                    raise RTCError("RTC_BACKEND_UNAVAILABLE", "Guidance requires a flow-matching action head with absolute actions")
+                    raise RTCError("RTC_BACKEND_UNAVAILABLE", "RTC requires a flow-matching action head with absolute actions")
             self._rtc_bootstrap = True
             self.session_mode = payload["rtc_mode"]
             self.off_reason = payload.get("off_reason")
@@ -571,7 +581,7 @@ class HumanoidPolicy:
         obs = payload if isinstance(payload, dict) else dict(kwargs)
         if "rtc" in obs and (self.rtc_protocol_version is None or
                              (self.rtc_protocol_version == 2 and self.session_mode == "off")):
-            raise RTCError("RTC_MODE_MISMATCH", "Enable a guidance session to supply RTC history")
+            raise RTCError("RTC_MODE_MISMATCH", "Enable an RTC session to supply RTC history")
         request_id = obs.get("request_id", "default")
         examples = obs.get("examples")
         if examples is not None:
@@ -611,8 +621,9 @@ class HumanoidPolicy:
                 },
             )
         if not ready:
-            if self.rtc_protocol_version == 2 and self.session_mode == "inference":
-                validate_prefix(obs.get("rtc"), horizon=self.action_horizon, bootstrap=self._rtc_bootstrap)
+            if self.rtc_protocol_version == 2 and self.session_mode != "off":
+                validate_prefix(obs.get("rtc"), self.session_mode, horizon=self.action_horizon,
+                                max_prefix_steps=self._rtc_metadata["max_prefix_steps"], bootstrap=self._rtc_bootstrap)
             logger.warning(
                 "State not ready; skipping inference (reason=%s request_id=%s)",
                 reason,
@@ -631,13 +642,17 @@ class HumanoidPolicy:
             return response
 
         sampler_kwargs = {}
+        committed = None
         if self.rtc_protocol_version == 2:
-            sampler_kwargs, rtc_status = prepare_sampler(self, obs.get("rtc"), pos, quat_wxyz)
+            sampler_kwargs, rtc_status, committed = prepare_sampler(self, obs.get("rtc"), pos, quat_wxyz)
+            if committed is not None:
+                sampler_kwargs["empty_prefix_from_dim"] = MA_GRIP_SLICE.start
         elif self.rtc_protocol_version == 1:
             rtc, rtc_status = self._prepare_rtc(obs.get("rtc"), obs.get("request_id"), pos, quat_wxyz)
             if rtc is not None:
                 sampler_kwargs["rtc"] = rtc
-        if self.rtc_protocol_version is not None and getattr(self.model.action_model, "supports_rtc", False):
+        if (self.rtc_protocol_version is not None and self.bundle.selected_mode == "inference"
+                and getattr(self.model.action_model, "supports_rtc", False)):
             sampler_kwargs["rtc_legacy"] = True
         sample = {"image": images, "lang": lang, "state": model_state}
         t0 = time.perf_counter()
@@ -667,6 +682,9 @@ class HumanoidPolicy:
             normalized_actions, self.action_q01, self.action_q99, self.action_mask
         )
         sim_actions = self._decode_actions_to_sim(model_actions, pos, quat_wxyz)
+        if committed is not None:
+            # Keep every queued command exact. The fresh gripper plan starts at the splice.
+            sim_actions[:len(committed)] = committed
 
         response = {
             "ready": True,

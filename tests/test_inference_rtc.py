@@ -119,7 +119,7 @@ def test_guided_websocket(version, checkpoint, model_loader, observation):
     load_sync_policy, load_inference_policy,
 ], ids=["plain", "v1", "v2", "sync", "inference"])
 @pytest.mark.parametrize("source", ["config", "companion"])
-def test_incompatible_weights_rejected(checkpoint, loader, source):
+def test_incomplete_declaration_rejected_before_deserialization(checkpoint, loader, source):
     if source == "companion":
         checkpoint.with_name(checkpoint.name + ".rtc.json").write_text('{"training_rtc":{"enabled":true}}')
     else:
@@ -127,4 +127,27 @@ def test_incompatible_weights_rejected(checkpoint, loader, source):
     checkpoint.write_bytes(b"invalid tensor archive")
     with pytest.raises(RTCError) as error:
         loader(checkpoint)
+    if loader is PolicyService:
+        assert error.value.code == "RTC_MODE_MISMATCH"
+    else:
+        expected = "RTC_METADATA_INVALID" if source == "companion" else "RTC_METADATA_INCOMPLETE"
+        assert error.value.code == expected
+
+
+def test_inference_loader_rejects_trained_weights(checkpoint):
+    config = {
+        "framework": {"action_model": {
+            "rtc": {"enabled": True, "max_prefix_length": 2}, "action_dim": 40,
+            "state_dim": 37, "future_action_window_size": 3,
+        }},
+        "rtc_contract": {"action_horizon": 4, "action_hz": 30, "external_action_dim": 38,
+                         "state_dim": 37, "model_action_dim": 40, "action_mode": "abs",
+                         "schema_id": "humanoid_abs38_v1", "quat_order": "wxyz",
+                         "state_gripper_semantics": "left_then_right_absolute"},
+        "rtc_metadata": {"method": "prefix_conditioning_v1", "sampler_id": "trained_prefix_cond_v1",
+                         "supports_empty_prefix": True, "prefix_encoding": "local_root_q99_clip_v1"},
+    }
+    OmegaConf.save(OmegaConf.create(config), checkpoint.parents[1] / "config.yaml")
+    with pytest.raises(RTCError) as error:
+        load_inference_policy(checkpoint, device="cpu")
     assert error.value.code == "RTC_MODE_MISMATCH"

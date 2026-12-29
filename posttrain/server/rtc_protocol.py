@@ -11,14 +11,15 @@ def require(condition, code, message):
         raise RTCError(code, message)
 
 
-def validate_prefix(rtc, *, horizon, bootstrap):
+def validate_prefix(rtc, mode, *, horizon, max_prefix_steps, bootstrap):
     require(isinstance(rtc, dict), "RTC_MODE_MISMATCH", "RTC object is required")
     require(rtc.get("version") == 2 and type(rtc.get("version")) is int,
             "RTC_MODE_MISMATCH", "RTC version must be 2")
-    allowed = {"version", "mode", "delay_steps", "previous_actions",
-               "max_guidance_weight", "prefix_attention_schedule"}
+    allowed = {"version", "mode", "delay_steps", "previous_actions"}
+    if mode == "inference":
+        allowed |= {"max_guidance_weight", "prefix_attention_schedule"}
     require(not (set(rtc) - allowed), "RTC_MODE_MISMATCH", "Unsupported RTC fields")
-    require(rtc.get("mode") == "inference", "RTC_MODE_MISMATCH", "RTC mode differs from session")
+    require(rtc.get("mode") == mode, "RTC_MODE_MISMATCH", "RTC mode differs from session")
     delay = rtc.get("delay_steps")
     require(isinstance(delay, Integral) and not isinstance(delay, (bool, np.bool_)),
             "DELAY_OUT_OF_RANGE", "delay_steps must be an integer")
@@ -35,20 +36,24 @@ def validate_prefix(rtc, *, horizon, bootstrap):
             "INVALID_PREFIX", "The first ready chunk requires an explicit empty prefix")
     if len(actions) == 0:
         require(bootstrap and delay == 0, "INVALID_PREFIX", "Empty prefix is only valid before the first ready chunk")
+    elif mode == "trained":
+        require(0 < delay == len(actions) <= max_prefix_steps and delay < horizon,
+                "DELAY_OUT_OF_RANGE", "Trained prefix must have d=L within the trained range")
     else:
         require(0 <= delay < len(actions) <= horizon, "DELAY_OUT_OF_RANGE", "Inference requires 0<=d<L<=H")
-    weight = rtc.get("max_guidance_weight", 5.0)
-    require(not isinstance(weight, bool) and isinstance(weight, (int, float)) and np.isfinite(weight) and weight > 0,
-            "INVALID_PREFIX", "Guidance weight must be finite and positive")
-    require(rtc.get("prefix_attention_schedule", "exp") in ("exp", "linear", "ones", "zeros"),
-            "INVALID_PREFIX", "Invalid guidance schedule")
+    if mode == "inference":
+        weight = rtc.get("max_guidance_weight", 5.0)
+        require(not isinstance(weight, bool) and isinstance(weight, (int, float)) and np.isfinite(weight) and weight > 0,
+                "INVALID_PREFIX", "Guidance weight must be finite and positive")
+        require(rtc.get("prefix_attention_schedule", "exp") in ("exp", "linear", "ones", "zeros"),
+                "INVALID_PREFIX", "Invalid guidance schedule")
     return actions, int(delay)
 
 
 def validate_session_config(config, metadata):
     require(isinstance(config, dict), "RTC_MODE_MISMATCH", "Reset payload is required")
     mode, execution = config.get("rtc_mode"), config.get("execution_mode")
-    require(mode in ("off", "inference"), "RTC_MODE_MISMATCH", "Unknown session mode")
+    require(mode in ("off", metadata["selected_mode"]), "RTC_MODE_MISMATCH", "Session mode differs from checkpoint")
     require(execution in ("sync", "async"), "RTC_MODE_MISMATCH", "Invalid execution mode")
     require(config.get("schema_id") == metadata["schema_id"], "SCHEMA_MISMATCH", "Schema mismatch")
     if mode == "off":
@@ -56,7 +61,7 @@ def validate_session_config(config, metadata):
                 (execution == "sync" and config.get("off_reason") == "sync"),
                 "RTC_MODE_MISMATCH", "Off reason conflicts with execution mode")
     else:
-        require(execution == "async", "RTC_MODE_MISMATCH", "Guidance requires async execution")
+        require(execution == "async", "RTC_MODE_MISMATCH", "RTC requires async execution")
 
 
 class RTCSession:
